@@ -1,0 +1,12 @@
+# oapi-codegen config for the Go REST server stubs.
+# Generates Echo handlers + models from api/openapi.yaml.
+#
+# NOTE: plain echo-server (not strict-server) is deliberate. The ingest handler
+# needs the raw request bytes to append to the WAL verbatim, and the alarm feed
+# needs the live echo.Context to stream SSE frames. A strict server would
+# unmarshal the body into a struct and own the response, taking both away.
+package: restgen
+output: gen/rest/rest.gen.go
+generate:
+  echo-server: true
+  models: true
