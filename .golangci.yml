@@ -1,0 +1,131 @@
+# Ported from the shared InCrowd config (~/www/incrowd/golang-lint/.golangci.yml)
+# via `golangci-lint migrate` (v1 -> v2 schema), with three repo-local changes:
+#   - `run.go` dropped, so the Go version is read from go.mod (1.26) rather
+#     than being pinned to 1.22.
+#   - depguard trimmed to the denials that apply outside InCrowd; the
+#     bitbucket.org/InCrowd-Sports and go-pg/jsontime rules are dead here.
+#   - tagliatelle set to snake, not camel: see the note on that block.
+# The custom `ctxlint` plugin is omitted; it loads /plugin/ctx-lint.so, which
+# only exists in the InCrowd CI image.
+version: "2"
+run:
+  concurrency: 4
+  modules-download-mode: readonly
+  issues-exit-code: 1
+  tests: true
+  allow-parallel-runners: false
+output:
+  formats:
+    text:
+      path: stdout
+      print-linter-name: true
+      print-issued-lines: true
+  path-prefix: ""
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - contextcheck
+    - decorder
+    - depguard
+    - errcheck
+    - errname
+    - errorlint
+    - exhaustive
+    - forbidigo
+    - forcetypeassert
+    - goconst
+    - makezero
+    - mnd
+    - nilerr
+    - nilnil
+    - prealloc
+    - predeclared
+    - staticcheck
+    - tagliatelle
+    - thelper
+    - unused
+    - wsl
+  settings:
+    decorder:
+      dec-order:
+        - type
+        - const
+        - var
+        - func
+      disable-dec-order-check: false
+      disable-init-func-first-check: false
+    depguard:
+      rules:
+        main:
+          deny:
+            - pkg: io/ioutil
+              desc: '`io/ioutil` was deprecated in Go 1.16: https://tip.golang.org/doc/go1.16#ioutil'
+            - pkg: github.com/golang/protobuf
+              desc: '`github.com/golang/protobuf` was superseded by `google.golang.org/protobuf`: https://pkg.go.dev/github.com/golang/protobuf@v1.5.2#section-readme'
+            - pkg: golang.org/x/exp
+              desc: '`golang.org/x/exp` is experimental and unreliable. Some may one day be promoted to the main repository or other subrepository, or they may be modified arbitrarily or even disappear altogether.'
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+    errorlint:
+      errorf: true
+      asserts: false
+      comparison: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    forbidigo:
+      forbid:
+        - pattern: ^print.*$
+        - pattern: fmt\.Print.*
+      exclude-godoc-examples: false
+    goconst:
+      match-constant: true
+      min-len: 3
+      min-occurrences: 3
+    prealloc:
+      simple: true
+      range-loops: true
+      for-loops: true
+    # snake, not the org-default camel: the JSON wire format here is not ours
+    # to choose. docs/event_schema.md and the Python generator/grader speak
+    # snake_case (device_id, in_room, ingested_at), so camel would flag every
+    # tag on the ingest and read paths.
+    tagliatelle:
+      case:
+        rules:
+          bson: camel
+          bun: snake
+          json: snake
+          pg: snake
+        use-field-name: false
+    wsl:
+      allow-cuddle-declarations: true
+      force-err-cuddling: true
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - linters:
+          - goconst
+        path: (.+)_test\.go
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+issues:
+  new: false
+  fix: false
+formatters:
+  enable:
+    - gofumpt
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
