@@ -120,7 +120,7 @@ func recoverState(config *Config, eventEngine *engine.Engine) (*wal.WAL, error) 
 			return err
 		}
 
-		eventEngine.Apply(event, time.Now())
+		eventEngine.Replay(event, time.Now())
 
 		return nil
 	})

@@ -91,9 +91,27 @@ func (e *Engine) worker() {
 	}
 }
 
-// Apply mutates in-memory state for one accepted event; it is the single path
-// used by both live workers and WAL replay.
+// Apply mutates in-memory state for one accepted event, arriving live.
 func (e *Engine) Apply(event Event, now time.Time) {
+	e.apply(event, now, true)
+}
+
+// Replay applies an event recovered from the WAL at boot. It is Apply without
+// the metrics.
+//
+// The counters describe what this process ingested. A fall already recorded in
+// alarms.jsonl is neither a new alarm nor a live duplicate -- and since the
+// alarm log is loaded *before* the WAL is replayed, every retained fall would
+// otherwise miss dedup and inflate alarms_deduped_total on every single boot,
+// by up to a full retention window's worth of falls.
+func (e *Engine) Replay(event Event, now time.Time) {
+	e.apply(event, now, false)
+}
+
+// apply is the one path both live ingest and replay run through, so recovery
+// can never diverge from what live ingest would have done. live gates only the
+// metrics, never the state.
+func (e *Engine) apply(event Event, now time.Time, live bool) {
 	switch event.Type {
 	case Heartbeat:
 		e.Devices.ApplyHeartbeat(event.DeviceID, event, now)
@@ -102,7 +120,7 @@ func (e *Engine) Apply(event Event, now time.Time) {
 			e.Rooms.ApplyPresence(event.RoomID, event.TSTime, *event.InRoom, now)
 		}
 	case FallWarn:
-		e.applyFall(event)
+		e.applyFall(event, live)
 	case Motion, SleepState, NetStatus:
 		// Ingested, WAL'd and counted, but no aggregation is required for
 		// these types beyond acceptance.
@@ -111,21 +129,23 @@ func (e *Engine) Apply(event Event, now time.Time) {
 	}
 }
 
-func (e *Engine) applyFall(event Event) {
-	if _, accepted := e.Alarms.TryAccept(event); !accepted {
-		if e.Metrics != nil {
-			e.Metrics.IncAlarmsDeduped()
-		}
+func (e *Engine) applyFall(event Event, live bool) {
+	_, accepted := e.Alarms.TryAccept(event)
+
+	if e.Metrics == nil || !live {
+		return
+	}
+
+	if !accepted {
+		e.Metrics.IncAlarmsDeduped()
 
 		return
 	}
 
-	if e.Metrics != nil {
-		e.Metrics.IncAlarms()
+	e.Metrics.IncAlarms()
 
-		if !event.ReceivedAt.IsZero() {
-			e.Metrics.ObserveAlarmLatency(time.Since(event.ReceivedAt).Seconds())
-		}
+	if !event.ReceivedAt.IsZero() {
+		e.Metrics.ObserveAlarmLatency(time.Since(event.ReceivedAt).Seconds())
 	}
 }
 
