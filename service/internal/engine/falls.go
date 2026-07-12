@@ -1,14 +1,14 @@
 package engine
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"log/slog"
-	"os"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/obad2015/careers-challenge-streaming-backend/service/internal/appendlog"
 )
 
 // Alarm is the persisted, API-facing representation of a distinct
@@ -30,8 +30,9 @@ type eventKey struct {
 	ts       string
 }
 
-// AlarmStore holds alarm history, fall-dedup state, and SSE subscribers
-// behind one mutex, so snapshot+subscribe is atomic; log writes use logMu.
+// AlarmStore holds alarm history, fall-dedup state, the SSE subscriber set, and
+// the alarm log behind one mutex, so snapshot+subscribe is atomic and the log is
+// written in id order.
 type AlarmStore struct {
 	mu     sync.Mutex
 	nextID uint64
@@ -41,27 +42,13 @@ type AlarmStore struct {
 	subs      map[uint64]chan Alarm
 	nextSubID uint64
 
-	logPath   string
-	logFile   *os.File
-	logMu     sync.Mutex
-	logWriter *bufio.Writer
-	flushStop chan struct{}
-	flushDone chan struct{}
+	log *appendlog.File
 }
 
 const (
 	// alarmLogFlushInterval is the group-commit tick: writes are flushed and
 	// fsynced on this interval by a background goroutine, never synchronously.
 	alarmLogFlushInterval = 100 * time.Millisecond
-
-	alarmLogFilePerm = 0o644
-
-	// alarmLogWriterBuffer batches log writes into megabyte-sized syscalls.
-	alarmLogWriterBuffer = 1 << 20
-
-	// Scanner limits for reading alarms.jsonl back at boot.
-	loadScannerInitial = 64 * 1024
-	loadScannerMax     = 1024 * 1024
 
 	// nanosPerSecond converts a UnixNano reading to the float seconds used on
 	// the wire (Alarm.IngestedAt) and the ?since= query param.
@@ -78,91 +65,41 @@ func NewAlarmStore() *AlarmStore {
 }
 
 // OpenLog opens (creating if needed) the append-only alarm log used as both
-// durable storage and the dedup source of truth, and starts its flush loop.
+// durable storage and the dedup source of truth, and starts its group-commit
+// loop. It is the same append-only log the WAL is built from; only the retention
+// policy differs -- alarms are never pruned, because /alarms must serve the full
+// history with stable ids for SSE resume.
 func (as *AlarmStore) OpenLog(path string) error {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, alarmLogFilePerm)
+	log, err := appendlog.Open(path, appendlog.Options{
+		Name:          "alarm log",
+		FlushInterval: alarmLogFlushInterval,
+	})
 	if err != nil {
 		return err
 	}
 
-	as.logPath = path
-	as.logFile = file
-	as.logWriter = bufio.NewWriterSize(file, alarmLogWriterBuffer)
-	as.flushStop = make(chan struct{})
-	as.flushDone = make(chan struct{})
-
-	go as.flushLoop()
+	as.log = log
 
 	return nil
-}
-
-// flushLoop group-commits the alarm log on a ticker, not per-alarm, so a
-// slow disk never sits on the ingest -> broadcast latency path.
-func (as *AlarmStore) flushLoop() {
-	ticker := time.NewTicker(alarmLogFlushInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			as.flushAndSync()
-		case <-as.flushStop:
-			as.flushAndSync()
-			close(as.flushDone)
-
-			return
-		}
-	}
-}
-
-// flushAndSync logs failures rather than swallowing them: a silent write
-// failure here would re-emit a fall as a new alarm on the next restart.
-func (as *AlarmStore) flushAndSync() {
-	as.logMu.Lock()
-	defer as.logMu.Unlock()
-
-	if err := as.logWriter.Flush(); err != nil {
-		slog.Error("alarm log: flush failed, buffered alarms are not durable", "error", err)
-		return
-	}
-
-	if err := as.logFile.Sync(); err != nil {
-		slog.Error("alarm log: fsync failed, buffered alarms are not durable", "error", err)
-	}
 }
 
 func (as *AlarmStore) Close() error {
-	if as.flushStop != nil {
-		close(as.flushStop)
-		<-as.flushDone
+	if as.log == nil {
+		return nil
 	}
 
-	if as.logFile != nil {
-		return as.logFile.Close()
-	}
-
-	return nil
+	return as.log.Close()
 }
 
 // LoadLog rebuilds in-memory alarm/dedup state from an existing alarms.jsonl.
-// Tolerates a truncated final line.
+// Tolerates a corrupt or truncated final line.
 func (as *AlarmStore) LoadLog(reader io.Reader) (int, error) {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, loadScannerInitial), loadScannerMax)
-
-	loaded := 0
 	var maxID uint64
 
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-
+	loaded, err := appendlog.ScanReader(reader, func(line []byte) error {
 		var alarm Alarm
 		if err := json.Unmarshal(line, &alarm); err != nil {
-			slog.Warn("skipping corrupt alarm log line", "error", err)
-			continue
+			return err
 		}
 
 		as.alarms = append(as.alarms, alarm)
@@ -172,15 +109,20 @@ func (as *AlarmStore) LoadLog(reader io.Reader) (int, error) {
 			maxID = alarm.ID
 		}
 
-		loaded++
+		return nil
+	})
+	if err != nil {
+		return loaded, err
 	}
 
 	if len(as.alarms) > 0 {
 		as.nextID = maxID + 1
 	}
 
-	// Falls can hit alarms.jsonl out of ID order (TryAccept releases mu before
-	// the log write), so re-sort by ID rather than trusting file order.
+	// TryAccept writes the log under mu, so a file this build produced is already
+	// id-ordered. Sort anyway: Since and Subscribe both binary-search as.alarms,
+	// so a hand-edited or older-build file that is out of order would not fail
+	// loudly here -- it would silently return the wrong alarms.
 	sort.Slice(as.alarms, func(i, j int) bool { return as.alarms[i].ID < as.alarms[j].ID })
 
 	return loaded, nil
@@ -194,9 +136,9 @@ func (as *AlarmStore) TryAccept(event Event) (alarm Alarm, ok bool) {
 	key := eventKey{deviceID: event.DeviceID, ts: event.TS}
 
 	as.mu.Lock()
+	defer as.mu.Unlock()
 
 	if _, exists := as.seen[key]; exists {
-		as.mu.Unlock()
 		return Alarm{}, false
 	}
 
@@ -222,6 +164,11 @@ func (as *AlarmStore) TryAccept(event Event) (alarm Alarm, ok bool) {
 
 	as.alarms = append(as.alarms, alarm)
 
+	// Under mu on purpose, so alarms.jsonl comes out id-ordered by construction.
+	// It costs nothing: this is a marshal and a memcpy into a 1MB buffer, and the
+	// fsync happens off this path on the group-commit tick.
+	as.appendToLog(alarm)
+
 	for subID, ch := range as.subs {
 		select {
 		case ch <- alarm:
@@ -232,16 +179,12 @@ func (as *AlarmStore) TryAccept(event Event) (alarm Alarm, ok bool) {
 		}
 	}
 
-	// log has its own lock
-	as.mu.Unlock()
-
-	as.appendToLog(alarm)
-
 	return alarm, true
 }
 
+// appendToLog buffers one alarm into the alarm log. Callers hold as.mu.
 func (as *AlarmStore) appendToLog(alarm Alarm) {
-	if as.logWriter == nil {
+	if as.log == nil {
 		return
 	}
 
@@ -251,12 +194,7 @@ func (as *AlarmStore) appendToLog(alarm Alarm) {
 		return
 	}
 
-	line = append(line, '\n')
-
-	as.logMu.Lock()
-	defer as.logMu.Unlock()
-
-	if _, err := as.logWriter.Write(line); err != nil {
+	if err := as.log.Append(line); err != nil {
 		slog.Warn("failed to append alarm to log", "error", err, "event_id", alarm.EventID)
 	}
 }
