@@ -40,6 +40,77 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Event'
+            examples:
+              heartbeat:
+                summary: Heartbeat (~1Hz, no payload)
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: heartbeat
+                  ts: "2026-05-23T14:32:07.120Z"
+                  seq: 15023
+              presence:
+                summary: Presence change
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: presence
+                  ts: "2026-05-23T14:35:10.500Z"
+                  seq: 15031
+                  in_room: true
+              motion:
+                summary: Motion
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: motion
+                  ts: "2026-05-23T14:36:12.340Z"
+                  seq: 15032
+                  magnitude: 0.34
+              sleep_state:
+                summary: Sleep state transition
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: sleep_state
+                  ts: "2026-05-23T21:40:00.000Z"
+                  seq: 15300
+                  state: asleep
+              fall_warn:
+                summary: Fall warning
+                description: |
+                  A device may resend the same physical fall 1-3 times within a
+                  few seconds; each resend shares this event's `device_id` and
+                  `ts` and is collapsed to a single alarm on ingest.
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: fall_warn
+                  ts: "2026-05-23T18:53:49.123Z"
+                  seq: 15230
+                  confidence: 0.93
+              fall_warn_jitter_resend:
+                summary: Fall warning (jitter resend of the same fall)
+                description: |
+                  Same `device_id` + `ts` as the `fall_warn` example above, so
+                  it dedups to the same alarm; only `seq` and `confidence`
+                  differ.
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: fall_warn
+                  ts: "2026-05-23T18:53:49.123Z"
+                  seq: 15231
+                  confidence: 0.91
+              net_status:
+                summary: Network status
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: net_status
+                  ts: "2026-05-23T19:01:02.045Z"
+                  seq: 15245
+                  rssi: -68
       responses:
         '202':
           description: Event accepted.
@@ -47,12 +118,35 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IngestAccepted'
+              example:
+                ok: true
         '400':
           description: Malformed event, unknown type, or `ts` outside the acceptance window.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+              examples:
+                ts_future:
+                  summary: Clock way off, event from the future
+                  value:
+                    error: "ts more than 1h in the future"
+                ts_past:
+                  summary: Buffer replay too stale to accept
+                  value:
+                    error: "ts more than 1h in the past"
+                missing_field:
+                  summary: Required field absent
+                  value:
+                    error: 'missing required field "room_id"'
+                invalid_payload:
+                  summary: Per-type payload field wrong or missing
+                  value:
+                    error: "fall_warn requires numeric confidence"
+                unknown_type:
+                  summary: Unrecognized `type`
+                  value:
+                    error: "unknown event type"
 
   /devices/{device_id}/health:
     get:
@@ -72,6 +166,17 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DeviceHealth'
+              examples:
+                known_device:
+                  summary: Device with a recent heartbeat
+                  value:
+                    last_heartbeat_ts: "2026-05-23T14:32:07.120Z"
+                    availability_5m: 0.984
+                never_seen:
+                  summary: Device unknown to the service
+                  value:
+                    last_heartbeat_ts: null
+                    availability_5m: 0
 
   /rooms/{room_id}/occupancy:
     get:
@@ -91,6 +196,14 @@ paths:
           description: Window to integrate occupancy over. Defaults to 5m.
           schema:
             $ref: '#/components/schemas/OccupancyWindow'
+          examples:
+            one_minute:
+              value: "1m"
+            five_minutes:
+              summary: Default
+              value: "5m"
+            one_hour:
+              value: "1h"
       responses:
         '200':
           description: Room occupancy.
@@ -98,12 +211,27 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RoomOccupancy'
+              examples:
+                occupied:
+                  summary: Room occupied for most of the window
+                  value:
+                    in_room: true
+                    occupied_pct: 0.62
+                    window_seconds: 300
+                unknown_room:
+                  summary: Room never seen (no presence history)
+                  value:
+                    in_room: false
+                    occupied_pct: 0
+                    window_seconds: 300
         '400':
           description: Unsupported window.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+              example:
+                error: "invalid window, expected 1m|5m|1h"
 
   /alarms:
     get:
@@ -123,7 +251,16 @@ paths:
             An unparseable value is treated as "all" rather than an error.
           schema:
             type: string
-          example: "1747000000"
+          examples:
+            epoch_seconds:
+              summary: Epoch seconds
+              value: "1779562000"
+            rfc3339:
+              summary: RFC3339 timestamp
+              value: "2026-05-23T18:50:00Z"
+            all:
+              summary: Empty returns every alarm
+              value: ""
       responses:
         '200':
           description: Matching alarms, ordered by id.
@@ -131,6 +268,29 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AlarmList'
+              examples:
+                with_alarms:
+                  summary: Two distinct falls
+                  value:
+                    alarms:
+                      - id: 118
+                        event_id: "dev_0042:2026-05-23T18:53:49.123Z"
+                        device_id: dev_0042
+                        room_id: room_021
+                        ts: "2026-05-23T18:53:49.123Z"
+                        confidence: 0.93
+                        ingested_at: 1779562429.842
+                      - id: 119
+                        event_id: "dev_0107:2026-05-23T19:14:02.500Z"
+                        device_id: dev_0107
+                        room_id: room_053
+                        ts: "2026-05-23T19:14:02.500Z"
+                        confidence: 0.88
+                        ingested_at: 1779563643.102
+                no_alarms:
+                  summary: Nothing matched (or none ingested yet)
+                  value:
+                    alarms: []
 
   /alarms/stream:
     get:
@@ -154,6 +314,7 @@ paths:
             type: integer
             format: int64
             minimum: 0
+          example: 117
         - name: since_id
           in: query
           required: false
@@ -162,6 +323,7 @@ paths:
             type: integer
             format: int64
             minimum: 0
+          example: 117
       responses:
         '200':
           description: An event stream that stays open until the client disconnects.
@@ -169,9 +331,21 @@ paths:
             text/event-stream:
               schema:
                 type: string
-              example: |
-                id: 1
-                data: {"id":1,"event_id":"dev_0001:2026-05-23T18:53:49.123Z","device_id":"dev_0001","room_id":"room_14","ts":"2026-05-23T18:53:49.123Z","confidence":0.92,"ingested_at":1747000000.123}
+              examples:
+                from_start:
+                  summary: Fresh connection, no resume cursor
+                  value: |
+                    id: 118
+                    data: {"id":118,"event_id":"dev_0042:2026-05-23T18:53:49.123Z","device_id":"dev_0042","room_id":"room_021","ts":"2026-05-23T18:53:49.123Z","confidence":0.93,"ingested_at":1779562429.842}
+
+                    id: 119
+                    data: {"id":119,"event_id":"dev_0107:2026-05-23T19:14:02.500Z","device_id":"dev_0107","room_id":"room_053","ts":"2026-05-23T19:14:02.500Z","confidence":0.88,"ingested_at":1779563643.102}
+                resumed:
+                  summary: "Reconnect with Last-Event-ID: 117 (or ?since_id=117)"
+                  description: Only alarms with `id` greater than the resume cursor are replayed.
+                  value: |
+                    id: 118
+                    data: {"id":118,"event_id":"dev_0042:2026-05-23T18:53:49.123Z","device_id":"dev_0042","room_id":"room_021","ts":"2026-05-23T18:53:49.123Z","confidence":0.93,"ingested_at":1779562429.842}
 
   /metrics:
     get:
@@ -185,6 +359,17 @@ paths:
             text/plain:
               schema:
                 type: string
+              example: |
+                # HELP events_ingested_total Events accepted by type.
+                # TYPE events_ingested_total counter
+                events_ingested_total{type="heartbeat"} 812934
+                events_ingested_total{type="fall_warn"} 261
+                # HELP alarms_active Distinct deduplicated falls recorded.
+                # TYPE alarms_active counter
+                alarms_active 119
+                # HELP ingest_shard_queue_depth Pending events per ingest shard.
+                # TYPE ingest_shard_queue_depth gauge
+                ingest_shard_queue_depth{shard="3"} 42
 
   /healthz:
     get:
@@ -198,6 +383,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Healthz'
+              example:
+                status: ok
 
 components:
   parameters:
@@ -207,7 +394,7 @@ components:
       required: true
       schema:
         type: string
-      example: dev_0001
+      example: dev_0042
 
     RoomId:
       name: room_id
@@ -215,7 +402,7 @@ components:
       required: true
       schema:
         type: string
-      example: room_14
+      example: room_021
 
   schemas:
     # x-enum-varnames on every enum: without it the `sleep_state` member of
@@ -246,6 +433,7 @@ components:
       type: string
       enum: ["1m", "5m", "1h"]
       default: "5m"
+      example: "5m"
       x-enum-varnames:
         - OccupancyWindow1m
         - OccupancyWindow5m
@@ -262,10 +450,10 @@ components:
       properties:
         device_id:
           type: string
-          example: dev_0001
+          example: dev_0042
         room_id:
           type: string
-          example: room_14
+          example: room_021
         type:
           $ref: '#/components/schemas/EventType'
         ts:
@@ -277,15 +465,18 @@ components:
           type: integer
           format: int64
           description: Monotonic per-device sequence number. May have gaps; not used for ordering.
+          example: 15230
         in_room:
           type: boolean
           description: presence only.
+          example: true
         magnitude:
           type: number
           format: double
           minimum: 0
           maximum: 1
           description: motion only.
+          example: 0.34
         state:
           $ref: '#/components/schemas/SleepState'
         confidence:
@@ -294,6 +485,7 @@ components:
           minimum: 0
           maximum: 1
           description: fall_warn only.
+          example: 0.93
         rssi:
           type: integer
           description: net_status only.
@@ -305,6 +497,7 @@ components:
       properties:
         ok:
           type: boolean
+          example: true
 
     DeviceHealth:
       type: object
@@ -328,6 +521,7 @@ components:
           minimum: 0
           maximum: 1
           description: Fraction of the last 5 minutes with at least one heartbeat, bucketed by device-clock second.
+          example: 0.984
 
     # Exactly the shape example_solution/service.py returns -- the README names
     # it as the shape the scorer reads, so it is kept byte-for-byte. The three
@@ -339,15 +533,18 @@ components:
         in_room:
           type: boolean
           description: State of the latest presence event by `ts`, regardless of window.
+          example: true
         occupied_pct:
           type: number
           format: double
           minimum: 0
           maximum: 1
           description: Fraction of the requested window the room was occupied.
+          example: 0.62
         window_seconds:
           type: integer
           description: The window `occupied_pct` was computed over.
+          example: 300
 
     Alarm:
       type: object
@@ -357,14 +554,17 @@ components:
           type: integer
           format: int64
           description: Monotonic, gapless from 1. Doubles as the SSE resume cursor.
+          example: 118
         event_id:
           type: string
           description: Dedup key, `device_id:ts`.
-          example: dev_0001:2026-05-23T18:53:49.123Z
+          example: dev_0042:2026-05-23T18:53:49.123Z
         device_id:
           type: string
+          example: dev_0042
         room_id:
           type: string
+          example: room_021
         ts:
           type: string
           description: |
@@ -377,10 +577,12 @@ components:
         confidence:
           type: number
           format: double
+          example: 0.93
         ingested_at:
           type: number
           format: double
           description: Server epoch seconds at acceptance. Used only for `?since=` filtering.
+          example: 1779562429.842
 
     AlarmList:
       type: object
@@ -405,3 +607,4 @@ components:
       properties:
         error:
           type: string
+          example: "ts more than 1h in the future"
