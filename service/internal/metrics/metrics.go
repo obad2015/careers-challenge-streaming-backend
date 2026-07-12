@@ -86,7 +86,7 @@ func New() *Metrics {
 		m.alarmLatency,
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "ingest_queue_depth",
-			Help: "Sum of pending events across all shard queues.",
+			Help: "Events accepted by ingest but not yet applied to aggregation state.",
 		}, m.queueDepth),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Name: "wal_segment_count",
