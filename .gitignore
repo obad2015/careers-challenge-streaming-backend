@@ -13,3 +13,7 @@ build/
 .env
 .env.local
 data/snapshots/
+
+# Service runtime state (WAL segments + alarm log).
+service/data/
+service/bin/
