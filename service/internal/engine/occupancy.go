@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -38,10 +39,10 @@ func (rs *RoomStore) ApplyPresence(roomID string, ts time.Time, inRoom bool, now
 	room.mu.Lock()
 	defer room.mu.Unlock()
 
+	// Binary insert, not append: an offline device replays events whose ts
+	// predates what is here. In the in-order case this is just an append.
 	idx := sort.Search(len(room.points), func(i int) bool { return !room.points[i].ts.Before(ts) })
-	room.points = append(room.points, presencePoint{})
-	copy(room.points[idx+1:], room.points[idx:])
-	room.points[idx] = presencePoint{ts: ts, inRoom: inRoom}
+	room.points = slices.Insert(room.points, idx, presencePoint{ts: ts, inRoom: inRoom})
 
 	rs.pruneLocked(room, now)
 }
