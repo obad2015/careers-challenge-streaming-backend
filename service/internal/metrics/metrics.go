@@ -4,7 +4,6 @@ package metrics
 
 import (
 	"net/http"
-	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -20,11 +19,6 @@ type Metrics struct {
 	alarmsDeduped  prometheus.Counter
 	sseSubscribers prometheus.Gauge
 	alarmLatency   prometheus.Histogram
-
-	// Pull-based (GaugeFunc): their sources (engine, WAL) are constructed after
-	// Metrics, so the funcs are stored atomically since a scrape can race startup.
-	queueDepthFn atomic.Pointer[func() int64]
-	walSegmentFn atomic.Pointer[func() int64]
 }
 
 // The known label values, pre-created so they always appear in a scrape.
@@ -84,14 +78,6 @@ func New() *Metrics {
 		m.alarmsDeduped,
 		m.sseSubscribers,
 		m.alarmLatency,
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "ingest_queue_depth",
-			Help: "Events accepted by ingest but not yet applied to aggregation state.",
-		}, m.queueDepth),
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "wal_segment_count",
-			Help: "Number of WAL segment files on disk.",
-		}, m.walSegments),
 	)
 
 	// A CounterVec only emits a series once its label is used; pre-create every
@@ -112,21 +98,14 @@ func (m *Metrics) Handler() http.Handler {
 	return promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{})
 }
 
-func (m *Metrics) SetQueueDepthFunc(fn func() int64) { m.queueDepthFn.Store(&fn) }
-func (m *Metrics) SetWALSegmentFunc(fn func() int64) { m.walSegmentFn.Store(&fn) }
-
-// queueDepth and walSegments read 0 until wired up, which is correct during startup before any shards exist.
-func (m *Metrics) queueDepth() float64 { return callGauge(&m.queueDepthFn) }
-
-func (m *Metrics) walSegments() float64 { return callGauge(&m.walSegmentFn) }
-
-func callGauge(holder *atomic.Pointer[func() int64]) float64 {
-	fn := holder.Load()
-	if fn == nil {
-		return 0
-	}
-
-	return float64((*fn)())
+// RegisterWALSegmentCount wires the wal_segment_count gauge to its source. It
+// cannot live in New: the WAL only exists once recovery has replayed the old
+// segments, which happens after the metrics are built.
+func (m *Metrics) RegisterWALSegmentCount(fn func() int64) {
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "wal_segment_count",
+		Help: "Number of WAL segment files on disk.",
+	}, func() float64 { return float64(fn()) }))
 }
 
 func (m *Metrics) IncIngested(eventType string) { m.ingested.WithLabelValues(eventType).Inc() }

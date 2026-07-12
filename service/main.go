@@ -53,10 +53,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	serviceMetrics.SetQueueDepthFunc(func() int64 { return eventEngine.QueueDepth() })
-	serviceMetrics.SetWALSegmentFunc(func() int64 { return eventLog.SegmentCount() })
-
-	eventEngine.Start()
+	serviceMetrics.RegisterWALSegmentCount(eventLog.SegmentCount)
 
 	router := echo.New()
 	router.HideBanner = true
@@ -139,8 +136,8 @@ func recoverState(config *Config, eventEngine *engine.Engine) (*wal.WAL, error) 
 }
 
 // shutdown is a courtesy, not the correctness mechanism: a hard kill relies on
-// the WAL and alarm log, not on this path. Live SSE subscribers get no goodbye
-// frame either way -- they see the socket drop and resume via Last-Event-ID.
+// the WAL and alarm log, not on this path. Nothing needs draining, since ingest
+// applies events on the handler goroutine.
 func shutdown(config *Config, httpServer *http.Server, eventEngine *engine.Engine, eventLog *wal.WAL) {
 	ctx, cancel := context.WithTimeout(context.Background(), config.ShutdownTimeout)
 	defer cancel()
@@ -151,7 +148,6 @@ func shutdown(config *Config, httpServer *http.Server, eventEngine *engine.Engin
 		slog.Warn("graceful shutdown did not complete", "error", err)
 	}
 
-	eventEngine.Stop()
 	eventLog.Close()
 
 	if err := eventEngine.Alarms.Close(); err != nil {

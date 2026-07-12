@@ -53,9 +53,9 @@ func (s *Server) IngestEvent(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, restgen.Error{Error: "internal error"})
 	}
 
-	// Blocks if the engine's queue is full: the required backpressure behavior
-	// is to delay, never drop and never 5xx on overload.
-	s.engine.Enqueue(event)
+	// Applied inline, so a fall is on the SSE feed before the 202 goes out.
+	// Overload blocks this handler on the WAL and entity locks: delay, never drop.
+	s.engine.Apply(event, receivedAt)
 	s.metrics.IncIngested(string(event.Type))
 
 	return c.JSON(http.StatusAccepted, restgen.IngestAccepted{Ok: true})

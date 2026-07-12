@@ -40,9 +40,7 @@ func newTestServer(t *testing.T) (*httptest.Server, *Server) {
 		t.Fatalf("wal.Open: %v", err)
 	}
 
-	serviceMetrics.SetQueueDepthFunc(func() int64 { return eventEngine.QueueDepth() })
-	serviceMetrics.SetWALSegmentFunc(func() int64 { return eventLog.SegmentCount() })
-	eventEngine.Start()
+	serviceMetrics.RegisterWALSegmentCount(eventLog.SegmentCount)
 
 	server := New(eventEngine, eventLog, serviceMetrics)
 
@@ -54,7 +52,6 @@ func newTestServer(t *testing.T) (*httptest.Server, *Server) {
 
 	t.Cleanup(func() {
 		ts.Close()
-		eventEngine.Stop()
 		eventLog.Close()
 		_ = eventEngine.Alarms.Close()
 	})

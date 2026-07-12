@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -29,86 +31,83 @@ func fall(deviceID string, ts time.Time) Event {
 	}
 }
 
-// A fall must reach the alarm store even when the event queue is completely
-// full: a queued fall would sit behind up to 64k heartbeats under a 10x burst.
-func TestEnqueue_FallBypassesSaturatedQueue(t *testing.T) {
+// Apply is synchronous, which is what lets ingest promise a fall is on the SSE
+// feed before it returns 202. Made async, the latency budget would quietly
+// depend on goroutine scheduling.
+func TestApply_FallIsVisibleImmediately(t *testing.T) {
 	engine := New(nil)
-	// Deliberately NOT started: no workers drain the queue, so it can be
-	// filled to capacity and left there.
 
-	for i := range queueCap {
-		engine.Enqueue(heartbeat("dev_flood", time.Now().Add(time.Duration(i)*time.Millisecond)))
-	}
-
-	if got := engine.QueueDepth(); got != queueCap {
-		t.Fatalf("queue depth = %d, want %d (queue should be saturated)", got, queueCap)
-	}
-
-	// With a full queue and no workers, this must not block.
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-
-		engine.Enqueue(fall("dev_faller", time.Now()))
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Enqueue(fall_warn) blocked on a full queue: falls must bypass backpressure")
-	}
+	engine.Apply(fall("dev_faller", time.Now()), time.Now())
 
 	if alarms := engine.Alarms.Since(time.Time{}); len(alarms) != 1 {
-		t.Fatalf("alarms = %d, want 1 (the fall should be applied inline)", len(alarms))
+		t.Fatalf("alarms = %d, want 1 immediately after Apply returned", len(alarms))
 	}
 }
 
-// A sustained flood of falls must not stop ordinary events from being
-// applied, since falls never enter the queue and so cannot starve it.
-func TestEnqueue_FallFloodDoesNotStarveHeartbeats(t *testing.T) {
+// Ingest applies on the HTTP goroutine, so many handlers hit one Engine at once.
+// Every event must land exactly once: no drops under contention, no lost device.
+func TestApply_ConcurrentIngestLosesNothing(t *testing.T) {
+	const (
+		goroutines      = 32
+		fallsPerRoutine = 25
+	)
+
 	engine := New(nil)
-	engine.Start()
+	base := time.Now()
 
-	defer engine.Stop()
+	var wg sync.WaitGroup
 
-	stopFlood := make(chan struct{})
-	floodDone := make(chan struct{})
+	for g := range goroutines {
+		wg.Add(1)
 
-	go func() {
-		defer close(floodDone)
+		go func() {
+			defer wg.Done()
 
-		for {
-			select {
-			case <-stopFlood:
-				return
-			default:
-				engine.Enqueue(fall("dev_faller", time.Now()))
+			for i := range fallsPerRoutine {
+				// Distinct device+ts, so none of these should dedup against another.
+				ts := base.Add(time.Duration(i) * time.Second)
+				engine.Apply(fall("dev_"+strconv.Itoa(g), ts), time.Now())
+
+				engine.Apply(heartbeat("dev_"+strconv.Itoa(g), ts), time.Now())
 			}
+		}()
+	}
+
+	wg.Wait()
+
+	if got, want := len(engine.Alarms.Since(time.Time{})), goroutines*fallsPerRoutine; got != want {
+		t.Errorf("alarms = %d, want %d: concurrent Apply dropped or duplicated falls", got, want)
+	}
+
+	for g := range goroutines {
+		if _, _, found := engine.DeviceHealth("dev_"+strconv.Itoa(g), time.Now()); !found {
+			t.Errorf("dev_%d has no health: its heartbeats were lost under contention", g)
 		}
-	}()
+	}
+}
 
-	engine.Enqueue(heartbeat("dev_beater", time.Now()))
+// Sensor jitter resends a fall with an identical ts. Even applied concurrently
+// from many goroutines, those must collapse to exactly one alarm.
+func TestApply_ConcurrentDuplicateFallsDedupToOne(t *testing.T) {
+	engine := New(nil)
+	ts := time.Now()
 
-	deadline := time.After(2 * time.Second)
+	var wg sync.WaitGroup
 
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
+	for range 64 {
+		wg.Add(1)
 
-	for {
-		select {
-		case <-ticker.C:
-			if _, _, found := engine.DeviceHealth("dev_beater", time.Now()); found {
-				close(stopFlood)
-				<-floodDone
+		go func() {
+			defer wg.Done()
 
-				return
-			}
-		case <-deadline:
-			close(stopFlood)
-			<-floodDone
-			t.Fatal("heartbeat was never applied while fall_warn flooded the engine")
-		}
+			engine.Apply(fall("dev_jitter", ts), time.Now())
+		}()
+	}
+
+	wg.Wait()
+
+	if got := len(engine.Alarms.Since(time.Time{})); got != 1 {
+		t.Fatalf("alarms = %d, want 1: the same fall deduped to more than one alarm", got)
 	}
 }
 
