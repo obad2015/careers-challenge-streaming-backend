@@ -30,9 +30,8 @@ type eventKey struct {
 	ts       string
 }
 
-// AlarmStore holds alarm history, fall-dedup state, the SSE subscriber set, and
-// the alarm log behind one mutex, so snapshot+subscribe is atomic and the log is
-// written in id order.
+// AlarmStore holds alarm history, dedup state, subscribers and the log behind
+// one mutex, so snapshot+subscribe is atomic and the log stays id-ordered.
 type AlarmStore struct {
 	mu     sync.Mutex
 	nextID uint64
@@ -64,11 +63,9 @@ func NewAlarmStore() *AlarmStore {
 	}
 }
 
-// OpenLog opens (creating if needed) the append-only alarm log used as both
-// durable storage and the dedup source of truth, and starts its group-commit
-// loop. It is the same append-only log the WAL is built from; only the retention
-// policy differs -- alarms are never pruned, because /alarms must serve the full
-// history with stable ids for SSE resume.
+// OpenLog opens the alarm log: durable storage and the dedup source of truth
+// across restarts. Nothing is ever pruned from it, because /alarms must serve
+// the full history with stable ids for SSE resume.
 func (as *AlarmStore) OpenLog(path string) error {
 	log, err := appendlog.Open(path, appendlog.Options{
 		Name:          "alarm log",
@@ -119,10 +116,8 @@ func (as *AlarmStore) LoadLog(reader io.Reader) (int, error) {
 		as.nextID = maxID + 1
 	}
 
-	// TryAccept writes the log under mu, so a file this build produced is already
-	// id-ordered. Sort anyway: Since and Subscribe both binary-search as.alarms,
-	// so a hand-edited or older-build file that is out of order would not fail
-	// loudly here -- it would silently return the wrong alarms.
+	// Since and Subscribe binary-search by id. An out-of-order file would not fail
+	// loudly here, it would quietly serve the wrong alarms on every resume.
 	sort.Slice(as.alarms, func(i, j int) bool { return as.alarms[i].ID < as.alarms[j].ID })
 
 	return loaded, nil
@@ -164,9 +159,8 @@ func (as *AlarmStore) TryAccept(event Event) (alarm Alarm, ok bool) {
 
 	as.alarms = append(as.alarms, alarm)
 
-	// Under mu on purpose, so alarms.jsonl comes out id-ordered by construction.
-	// It costs nothing: this is a marshal and a memcpy into a 1MB buffer, and the
-	// fsync happens off this path on the group-commit tick.
+	// Under mu, so the file comes out id-ordered. Costs nothing: a marshal and a
+	// memcpy into the buffer; the fsync happens off this path on the commit tick.
 	as.appendToLog(alarm)
 
 	for subID, ch := range as.subs {

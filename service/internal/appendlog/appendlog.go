@@ -1,12 +1,7 @@
-// Package appendlog implements the append-only line log that both the
-// write-ahead log and the alarm log are built from: buffered appends,
-// group-committed on a ticker, optionally rotated, and scanned back
-// line-by-line at boot.
-//
-// It deliberately knows nothing about events, alarms, segments or retention.
-// Those policies live in the packages that own them; what is shared here is the
-// durability mechanism, which is fiddly enough that having two copies of it was
-// a standing invitation for them to drift apart.
+// Package appendlog is the append-only line log the WAL and the alarm log are
+// both built from: buffered appends, group-committed on a ticker, optionally
+// rotated, and scanned back line-by-line at boot. Segmentation and retention are
+// the callers' business, not its own.
 package appendlog
 
 import (
@@ -24,13 +19,11 @@ type Options struct {
 	// Name labels this log in error messages ("wal", "alarm log").
 	Name string
 
-	// FlushInterval is the group-commit tick: buffered lines are flushed and
-	// fsynced this often, never synchronously per append. A hard kill loses at
-	// most this window.
+	// FlushInterval is the group-commit tick. A hard kill loses at most this much.
 	FlushInterval time.Duration
 
-	// RotateInterval, if non-zero, rolls onto a new file (named by NextPath)
-	// once the active one is this old. Zero means the file never rotates.
+	// RotateInterval rolls onto a new file once the active one is this old.
+	// Zero means never rotate.
 	RotateInterval time.Duration
 
 	// NextPath names the file to roll onto. Required when RotateInterval > 0.
@@ -54,14 +47,11 @@ type File struct {
 const (
 	filePerm = 0o644
 
-	// writerBuffer batches appends into megabyte-sized write() syscalls. At the
-	// 50k events/s burst target, bufio's 4KB default would force a syscall
-	// roughly every 27 events while holding mu -- the lock every append
-	// serializes on.
+	// 1MB, not bufio's 4KB default: at 50k events/s that default would force a
+	// write() syscall every ~27 events while holding mu, which all appends share.
 	writerBuffer = 1 << 20
 
-	// A truncated final line from a hard kill must not abort the scan, so the
-	// scanner starts at 64KB and tolerates lines up to 4MB.
+	// Generous, so a long line is read back rather than aborting the segment.
 	scannerInitial = 64 * 1024
 	scannerMax     = 4 * 1024 * 1024
 )
@@ -97,9 +87,8 @@ func (f *File) openLocked(path string, now time.Time) error {
 	return nil
 }
 
-// Append buffers one line; a trailing newline is added. The line lands in the
-// active file, and only then is rotation considered, so a rotation can never
-// strand the line that triggered it.
+// Append buffers one line, newline included. The line is written before rotation
+// is considered, so a rotation cannot strand the line that triggered it.
 func (f *File) Append(line []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -149,9 +138,8 @@ func (f *File) Path() string {
 	return f.file.Name()
 }
 
-// commitLocked group-commits the buffer. A failure is logged loudly rather than
-// swallowed: silence here would leave the service looking healthy while its
-// durability guarantee is gone.
+// commitLocked group-commits the buffer. Failures are loud, never swallowed: a
+// silent one leaves the service healthy-looking with no durability at all.
 func (f *File) commitLocked() {
 	if err := f.writer.Flush(); err != nil {
 		slog.Error("appendlog: flush failed, buffered lines are not durable",
@@ -212,13 +200,9 @@ func Scan(path string, apply func(line []byte) error) (int, error) {
 	return scan(file, path, apply)
 }
 
-// ScanReader reads r line by line, calling apply for each non-empty line and
-// returning the number that applied cleanly.
-//
-// A line apply rejects -- a corrupt line, or the truncated final line left by a
-// hard kill -- is logged and skipped rather than aborting the scan. Recovery
-// that gives up on the last partial write would throw away every good line
-// behind it.
+// ScanReader reads r line by line, returning how many lines applied cleanly. A
+// line apply rejects -- corrupt, or the torn tail of a hard kill -- is logged and
+// skipped, since giving up there would discard every good line behind it.
 func ScanReader(r io.Reader, apply func(line []byte) error) (int, error) {
 	return scan(r, "", apply)
 }

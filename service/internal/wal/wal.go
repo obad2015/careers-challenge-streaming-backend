@@ -1,11 +1,7 @@
-// Package wal implements a write-ahead log (WAL): a segmented, time-retained,
-// append-only log of raw event bytes, used to rebuild in-memory state after a
-// restart.
-//
-// The durability mechanics -- buffered appends, group commit, fsync, rotation,
-// tolerant replay -- come from internal/appendlog. What lives here is the policy
-// the WAL adds on top: how segments are named, when they expire, and how the
-// whole set is replayed oldest-first.
+// Package wal implements a write-ahead log: a segmented, time-retained log of
+// raw event bytes, replayed at boot to rebuild in-memory state. The durability
+// mechanics come from internal/appendlog; the segment naming, expiry and
+// oldest-first replay are here.
 package wal
 
 import (
@@ -40,29 +36,23 @@ type segmentInfo struct {
 }
 
 const (
-	// flushInterval is the group-commit tick, so a hard kill loses at most 100ms
-	// of buffered events.
+	// A hard kill loses at most this much buffered ingest.
 	flushInterval = 100 * time.Millisecond
 
-	// retentionInterval is how often expired segments are swept. Retention is
-	// measured in tens of minutes, so there is nothing to gain from checking
-	// more often than this.
+	// Retention is measured in tens of minutes; sweeping faster buys nothing.
 	retentionInterval = 5 * time.Second
 
 	dirPerm = 0o755
 )
 
-// segmentPath names a segment for the instant it was opened. Nanosecond
-// granularity, so two rotations within the same second cannot collide.
+// segmentPath names a segment for the instant it opened, at nanosecond
+// granularity so two rotations in the same second cannot collide.
 func segmentPath(dir string, at time.Time) string {
 	return filepath.Join(dir, fmt.Sprintf("segment-%d.jsonl", at.UnixNano()))
 }
 
-// Open creates dir if needed, opens a fresh segment, and starts the background
-// group-commit and retention loops.
-//
-// Call ReplayAll *first*: Open starts a new segment, and recovery has to read
-// the old ones before the writer touches the directory.
+// Open starts a fresh segment plus the group-commit and retention loops. Call
+// ReplayAll first: recovery must read the old segments before Open adds one.
 func Open(dir string, rotateInterval, retention time.Duration) (*WAL, error) {
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return nil, err
@@ -199,9 +189,8 @@ func (w *WAL) SegmentCount() int64 {
 	return int64(len(segments))
 }
 
-// ReplayAll reads every segment oldest-first, calling apply(line) for each line.
-// A segment that fails mid-way is logged and the rest are still replayed: partial
-// recovery beats none.
+// ReplayAll reads every segment oldest-first. A segment that fails mid-way is
+// logged and the rest still replay: partial recovery beats none.
 func ReplayAll(dir string, apply func(line []byte) error) (segments int, events int, err error) {
 	segmentList, err := listSegments(dir)
 	if err != nil {
