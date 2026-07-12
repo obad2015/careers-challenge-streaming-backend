@@ -8,62 +8,42 @@
 
 ## Stack and storage
 
-- **Compute:** Go. The aggregation core is stdlib-only; every dependency sits at the edge and earns its place: **Echo + oapi-codegen** (the HTTP layer is generated from `service/api/openapi.yaml`, so the spec is the contract, not the handlers), **prometheus/client_golang** (counters and a real histogram are a library's job), **go-envconfig** (declarative config with fail-fast validation).
-- **Storage:** an append-only JSONL **WAL** (write-ahead log; 5-min segments, 75-min retention, 100ms group fsync) plus a separate `alarms.jsonl`. All aggregation state is in memory and rebuilt from the WAL on boot. No database and no broker: every queryable window is ≤1h, so a segmented log that replays in milliseconds is the smallest durable thing that works. Kafka would not earn its place here.
-- **Transport:** HTTP `POST /events`; SSE for the alarm feed, resumable via `Last-Event-ID`.
+Go, stdlib-only in the aggregation core; dependencies sit at the edge (**Echo + oapi-codegen**, so `api/openapi.yaml` is the contract; **prometheus/client_golang**; **go-envconfig**). Dedup is exact on `device_id + ts` — a distance rule would false-merge two real falls.
+
+One append-only JSONL log type (`internal/appendlog`: buffered appends, 100ms group fsync, replay tolerating the torn tail of a hard kill). The **WAL** adds 5-min segments and 75-min retention; `alarms.jsonl` reuses it with no retention, since `/alarms` must serve full history with stable ids for SSE resume. State is in memory, rebuilt from the WAL on boot. No database, no broker: every window is ≤1h, so a log replaying in 300ms is the smallest durable thing that works.
+
+
+
+
+`tidwall/wal` is the wrong shape: index-addressed for Raft, while retention here is *time*-based. `Config.Validate` refuses to boot unless `WAL_RETENTION` exceeds the 1h query window plus a rotation — below that, a restart rebuilds occupancy from truncated history and answers confidently wrong. Adopting it means crash-proofing a time→index map: more code, no `cat segment-*.jsonl`.
 
 ## Ordering and late events
 
-Aggregations key off the device `ts`, never arrival, and every apply is **commutative**, which is exactly what makes late events and replay work, and why no per-device writer goroutine or sharding is needed. Occupancy keeps a ts-sorted presence timeline per room (binary insert) integrated over the window with state-at-window-start anchoring; a 20-minute replay slots in and the windows self-correct. Health keeps a circular bitset of heartbeat-seconds, so a write is O(1) rather than a prune scan.
-
-Devices drift ±30s, and heartbeat seconds are bucketed by *device* clock, so the 5m availability window is evaluated in the device's own time base, using an offset sampled from its newest live heartbeat. Measuring against the server clock instead silently costs a perfectly healthy 1Hz device ~10% of its availability.
-
-`ts` beyond ±1h is rejected at ingest; WAL replay skips that recheck, since those events were already accepted once.
+Aggregations key off the device `ts`, never arrival, and every apply is **commutative** — which is what makes late events work, and why no sharding is needed. Occupancy keeps a ts-sorted presence timeline per room (binary insert), integrated with state-at-window-start anchoring, so a 20-minute offline replay slots in and the window self-corrects. Health buckets heartbeat-seconds into a circular bitset by *device* clock: devices drift ±30s, and the server clock silently costs a healthy 1Hz device ~10% availability.
 
 ## Backpressure
 
-One bounded queue (64k) feeding a worker pool. When it fills, the ingest handler **blocks: delay, never drop, never 5xx**. `fall_warn` skips the queue entirely and is applied inline on the ingest goroutine: falls are rare, so they reach the SSE feed before the handler returns and never wait behind a backlog of heartbeats. That *is* the prioritization, and it needs no priority queue or starvation guard. All disk writes are buffered and group-committed off the request path.
+No queue, no worker pool. The handler appends to the WAL and applies inline, so a fall reaches the SSE feed before the 202 goes out — no priority mechanism needed. Overload blocks the handler: **delay, never drop, never 5xx**.
+
+I benchmarked a 64k queue + 16 workers against this. Under a 50k events/s burst it never exceeded **77 of its 65,536 slots**: every event first passes the WAL's append lock, which admits arrivals far more slowly than the workers drained them. It was capacity that could never become throughput, and cost ~80 lines. The real contention is `wal.mu` (>91% of lock-wait) — where I would optimize next.
 
 ## Restart correctness
 
-Boot loads `alarms.jsonl` (the dedup source of truth, `event_id = device:ts`), *then* replays the WAL through the same apply path as live ingest, idempotent by construction. A hard kill loses at most the ~100ms unflushed tail, and a lost alarm-log tail re-derives from the WAL.
+Boot loads `alarms.jsonl` (the dedup source of truth), *then* replays the WAL through the same apply path, idempotent by construction. Replay skips metrics: alarms load first, so every retained fall misses dedup on the way back in, and counting those would report phantom duplicates on every boot.
 
-## How to run it locally
+## Measured — adversarial (burst + 20% offline replay + ±30s skew), 200 devices
 
-Two ways, both serving `:8080`, so the eval targets either identically:
+- **Ingest:** 130,278 events, all accepted, **0 failed**.
+- **Dedup:** 1,691 distinct falls, **1,691 alarms — exact**.
+- **Alarm latency (ingest → broadcast):** every alarm landed in the histogram's smallest bucket, so **p50, p95 and p99 are each under 5ms** against a 1s budget. (Mean: 33µs.)
+- **Restart:** `kill -9` under load. **130,278 events replayed in 307ms**, dedup held.
 
-```bash
-make run     # on the host: go run, data in ./data. Fastest loop for development.
+## Running it
 
-make up      # in Docker: builds the image, runs it detached, data in a named volume.
-make logs    #   tail it
-make restart #   restart the container, KEEPING the volume -> exercises WAL recovery
-make down    #   stop it
-make clean   #   stop it and wipe the volume (no WAL, no alarms, no history)
-```
-
-Then, from the repo root:
-
-```bash
-make smoke   # or: baseline / burst / offline / adversarial
-make check   # the gate: format, lint (incl. staticcheck), vet, race tests
-```
-
-## Reported metrics
-
-Measured on the **adversarial** scenario (burst + 20% offline replay + ±30s skew), 200 devices:
-
-- **Ingest:** 128,262 events generated, 128,262 ingested, **0 failed**. Queue depth back to 0.
-- **Dedup:** 1,645 distinct falls in ground truth, **1,645 alarms returned, exact**, with 1,662 jitter duplicates collapsed.
-- **Alarm feed latency (ingest → broadcast):** all 1,645 alarms landed in the ≤5ms bucket; mean 46µs. **p95 well under the 1s budget.**
-- **Restart:** `kill -9` under load, then restart. Replayed **129,323 events in 398ms**; dedup held across the reboot (re-posting a fall after recovery produced no new alarm), and an SSE consumer resumed via `Last-Event-ID` with 0 missed and 0 duplicated alarms.
-- Burst scenario: 136,714 events, 0 failed, 1,733/1,733 alarms exact.
-- Hot paths: `decodeEvent` 1.75µs (13 allocs), `TryAccept` dedup 31ns (0 allocs), heartbeat apply 23ns (0 allocs).
+`make run` (:8080) or `make up`; `make restart` keeps the volume, exercising recovery. `make smoke` runs the eval. `make check` is the gate.
 
 ## With another week
 
-- **Replicas / scale-out.** `device_id` already partitions cleanly, so shard devices across processes behind a consistent-hash router and run N replicas behind the LB. Rooms span devices, so room occupancy needs either a room-affine second hop or a merge at query time. That's the real design work, not the sharding.
-- **A broker, but Kafka, not RabbitMQ.** Only once a *second* consumer needs the stream (analytics, ML, a nurse-station UI). Kafka's replayable partitioned log is the right shape and would subsume my WAL; RabbitMQ is a task queue and would have to be paired with a separate store anyway. Today, with one consumer, it would be pure overhead.
-- **A database, for history the WAL is not meant to hold.** Every current window is ≤1h. The moment the product asks "occupancy over the last 30 days", that's a time-series store (ClickHouse or TimescaleDB) fed from the same stream, with Postgres for the device/room registry. Aggregation stays in memory; the DB serves the long tail.
-- **Harden the WAL.** Length-prefixed binary records with CRC32 (JSONL detects a torn tail only by luck), plus periodic state snapshots so replay is O(state) instead of O(retained events). Recovery is 400ms today and grows with retention.
-- **Property-test the occupancy integrator** against a brute-force reference implementation, which is where I'd expect a remaining edge-case bug to be.
+- **Harden the WAL:** length-prefixed records with CRC32 (JSONL detects a torn tail only by luck), plus snapshots so replay is O(state), not O(retained events).
+- **Property-test the occupancy integrator** against a brute-force reference — where I would expect a remaining edge-case bug.
+- **Scale out:** `device_id` partitions cleanly, but rooms span devices, so occupancy needs a room-affine hop or a query-time merge.
