@@ -15,6 +15,10 @@ type Engine struct {
 	Rooms   *RoomStore
 	Alarms  *AlarmStore
 	Metrics *metrics.Metrics
+
+	// q is nil unless StartQueue is called. Benchmark scaffolding only; see
+	// queue_bench.go.
+	q *queueMode
 }
 
 func New(m *metrics.Metrics) *Engine {

@@ -57,7 +57,12 @@ func (s *Server) IngestEvent(c echo.Context) error {
 
 	// Applied inline, so a fall is on the SSE feed before the 202 goes out.
 	// Overload blocks this handler on the WAL and entity locks: delay, never drop.
-	s.engine.Apply(event, receivedAt)
+	if s.engine.Queued() {
+		s.engine.Enqueue(event)
+	} else {
+		s.engine.Apply(event, receivedAt)
+	}
+
 	s.metrics.IncIngested(string(event.Type))
 
 	return c.JSON(http.StatusAccepted, restgen.IngestAccepted{Ok: true})

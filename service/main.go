@@ -8,9 +8,11 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -46,6 +48,40 @@ func main() {
 
 	serviceMetrics := metrics.New()
 	eventEngine := engine.New(serviceMetrics)
+
+	// Benchmark scaffolding. INGEST_MODE=queued restores the 64k queue and the 16
+	// workers; PROFILE=1 turns on mutex and block profiling behind pprof on :6060.
+	if os.Getenv("PROFILE") == "1" {
+		runtime.SetMutexProfileFraction(1)
+		runtime.SetBlockProfileRate(1)
+
+		go func() {
+			//nolint:gosec // scratch profiling endpoint, benchmark builds only
+			if err := http.ListenAndServe("localhost:6060", nil); err != nil {
+				slog.Error("pprof server", "error", err)
+			}
+		}()
+
+		slog.Info("profiling enabled", "pprof", "localhost:6060")
+	}
+
+	if os.Getenv("INGEST_MODE") == "queued" {
+		eventEngine.StartQueue()
+
+		defer func() {
+			slog.Info("queue high water",
+				"peak_depth", eventEngine.QueueHighWater(),
+				"capacity", eventEngine.QueueCap(),
+				"pct_of_cap", float64(eventEngine.QueueHighWater())/float64(eventEngine.QueueCap())*100,
+			)
+			eventEngine.StopQueue()
+		}()
+
+		slog.Info("ingest mode", "mode", "queued",
+			"queue_cap", eventEngine.QueueCap(), "workers", 16)
+	} else {
+		slog.Info("ingest mode", "mode", "inline")
+	}
 
 	eventLog, err := recoverState(config, eventEngine)
 	if err != nil {
