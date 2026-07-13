@@ -163,7 +163,8 @@ func TestEndToEnd_HealthOccupancyAlarms(t *testing.T) {
 		}
 	}
 
-	// Give shard workers a moment to process (async pipeline).
+	// Ingest applies inline, so this is already true; poll anyway rather than
+	// bake the timing of the HTTP round trip into the test.
 	waitFor(t, func() bool {
 		_, body := getJSON(t, ts.URL+"/devices/dev_1/health")
 		return body["last_heartbeat_ts"] != nil

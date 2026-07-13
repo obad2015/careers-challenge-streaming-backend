@@ -10,8 +10,8 @@ import (
 
 // Config holds every deployment-tunable knob, resolved from the environment
 // at startup. Internal tuning constants that do not vary per deployment
-// (shard count, queue capacities, WAL flush interval, SSE buffer size) stay
-// as constants in their own packages rather than leaking into this surface.
+// (WAL flush interval, SSE buffer size, scanner limits) stay as constants in
+// their own packages rather than leaking into this surface.
 type Config struct {
 	// Port is the HTTP listen port for both ingest and the read endpoints.
 	Port string `env:"PORT,default=8080"`

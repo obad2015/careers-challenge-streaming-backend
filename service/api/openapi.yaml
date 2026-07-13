@@ -32,8 +32,11 @@ paths:
         write-ahead log before being applied, so recovery replays exactly what
         was accepted.
 
-        Backpressure is handled by delaying, never dropping: if the shard queue
-        for the device is full this call blocks rather than returning an error.
+        The event is applied to the aggregation state before this call returns,
+        so a fall_warn is on the alarm feed by the time you get your 202.
+
+        Backpressure is handled by delaying, never dropping: under load this call
+        blocks on the log append rather than returning an error.
       requestBody:
         required: true
         content:
@@ -360,16 +363,28 @@ paths:
               schema:
                 type: string
               example: |
-                # HELP events_ingested_total Events accepted by type.
+                # HELP events_ingested_total Accepted events by type.
                 # TYPE events_ingested_total counter
                 events_ingested_total{type="heartbeat"} 812934
                 events_ingested_total{type="fall_warn"} 261
-                # HELP alarms_active Distinct deduplicated falls recorded.
-                # TYPE alarms_active counter
-                alarms_active 119
-                # HELP ingest_shard_queue_depth Pending events per ingest shard.
-                # TYPE ingest_shard_queue_depth gauge
-                ingest_shard_queue_depth{shard="3"} 42
+                # HELP events_rejected_total Rejected events by reason.
+                # TYPE events_rejected_total counter
+                events_rejected_total{reason="ts_future"} 3
+                # HELP alarms_total Distinct fall alarms accepted.
+                # TYPE alarms_total counter
+                alarms_total 119
+                # HELP alarms_deduped_total Fall warnings recognized as duplicates.
+                # TYPE alarms_deduped_total counter
+                alarms_deduped_total 142
+                # HELP alarm_emit_latency_seconds Ingest to broadcast latency for alarms.
+                # TYPE alarm_emit_latency_seconds histogram
+                alarm_emit_latency_seconds_bucket{le="0.005"} 119
+                # HELP sse_subscribers Currently connected /alarms/stream subscribers.
+                # TYPE sse_subscribers gauge
+                sse_subscribers 2
+                # HELP wal_segment_count Number of WAL segment files on disk.
+                # TYPE wal_segment_count gauge
+                wal_segment_count 16
 
   /healthz:
     get:
