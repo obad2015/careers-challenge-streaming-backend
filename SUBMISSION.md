@@ -26,7 +26,17 @@ Devices buffer offline and replay on reconnect, so events arrive late and out of
 
 No queue, no worker pool. The handler appends to the WAL and applies inline before returning 202, so a `fall_warn` is on the SSE feed before the sender gets its ack. That is the prioritization the brief asks for, with no priority queue and nothing to starve. Overload blocks the handler on the log append: **delay, never drop, never 5xx.**
 
-I built the 64k-queue, 16-worker version first, then compared both designs with a Go harness driving the parse, WAL-append and apply path directly at a paced 50k events/s, with no HTTP layer in front. The queue never held more than **77 of its 65,536 slots**: every event first passes the WAL's single append lock, which admits arrivals more slowly than the workers drained them, and a buffer behind the bottleneck is dead weight. A mutex profile put over 91% of lock-wait on that append lock in both designs. Stated plainly: that harness was scratch code and is not committed, so these figures are not yet reproducible from a clone (see the last section). The eval results below are reproducible with `make`.
+I built the 64k-queue, 16-worker version first and kept it until the numbers killed it. The bundled Python generator is a single-threaded `urlopen` loop and cannot get near the brief's burst rate, so the comparison runs on `service/cmd/loadgen`: 5,000 devices, 512 concurrent senders, a paced 50,000 events/s for 30s, over real HTTP. Both designs sustain it, 49,960 to 50,010 events/s, about 1.5M events a run, every response a 202, zero failures.
+
+Under that load the queue peaked at **632 to 1,309 of its 65,536 slots across four runs, 1 to 2% of capacity.** Every event first passes the WAL's single append lock, which admits arrivals far more slowly than 16 workers drain them, so a buffer parked behind the bottleneck is dead weight. A mutex profile says the same thing from the other side: that one append lock is **99.4% of all lock-wait inline and 96.8% queued**, with the queue's own channel accounting for the 3.0%.
+
+Latency does **not** separate the two designs, and I would rather be precise than claim a win I cannot support. Over three runs each, p99 ranged 19.0 to 23.5ms inline and 11.3 to 22.0ms queued: the spread within each design is wider than the gap between them, so on this evidence they are indistinguishable. One pair of runs did suggest the queue doubled p99; repeating it showed that was noise.
+
+So the case against the queue is not that it costs latency. It is that it buys nothing, while costing ~80 lines, a drain-on-shutdown dance, and a `fall_warn` priority special case whose only job was to dodge a backlog that cannot form. Dead weight, removed.
+
+Both findings are one finding: the queue sits idle *because* the append lock serializes ingest ahead of it. Relieve that lock, by sharding it or batching harder in group commit, and the question genuinely reopens.
+
+Reproduce with `go run ./cmd/loadgen -rate 50000 -duration 30s` against a running service. The queued build, its `INGEST_MODE` switch and the in-process high-water tracker live on the `bench/measure` branch: a Prometheus gauge sampled at scrape interval cannot catch a transient peak, so depth is tracked in-process rather than scraped.
 
 ## Restart correctness
 
@@ -40,10 +50,13 @@ The durability bound: appends are fsynced on the 100ms tick and the 202 precedes
 
 ## Measured: adversarial (burst + 20% offline replay + ±30s skew), 200 devices
 
-- **Ingest:** 130,278 events, all accepted, **0 failed**.
-- **Dedup:** 1,691 distinct falls in ground truth, **1,691 alarms, exact**.
-- **Alarm latency** (ingest to broadcast, measured in-service): every alarm in the histogram's smallest bucket, so **p50, p95 and p99 each under 5ms** against a 1s budget; mean 33µs.
-- **Restart:** `kill -9`, restart on the same data dir: **130,278 events replayed in 307ms**, dedup held. The kill landed after the send loop drained; a mid-burst kill would lose up to the 100ms bound above.
+Numbers below are from a 12-core linux/amd64 box, go1.26.4.
+
+- **Ingest:** 129,341 events, all accepted, **0 failed**.
+- **Dedup:** 1,705 distinct falls in ground truth, **1,705 alarms, exact**.
+- **Alarm latency** (ingest to broadcast, measured in-service): mean **38µs**, and 1,311 of 1,312 alarms land in the histogram's smallest bucket, so **p50, p95 and p99 are all under 5ms** against a 1s budget. One outlier fell in the 5 to 10ms bucket.
+- **Restart:** `kill -9`, restart on the same data dir: **129,341 events replayed and 1,705 alarms reloaded in 308ms**, dedup held exactly. The kill landed after the send loop drained; a mid-burst kill would lose up to the 100ms bound above.
+- **Burst, 5,000 devices at 50,000 events/s** (`cmd/loadgen`, separate from the eval): 1,500,541 events at a sustained 49,978/s, **zero drops, zero 5xx**, every response a 202. See Backpressure above.
 
 ## Running it
 
@@ -51,7 +64,7 @@ The durability bound: appends are fsynced on the 100ms tick and the 202 precedes
 
 ## With another week
 
-- **Commit a load harness** so the 50k/s comparison is reproducible; the bundled Python generator is single-threaded and cannot reach that rate.
+- **Relieve the WAL append lock.** It is 99% of all lock-wait and therefore the entire ceiling: shard it, or batch harder in group commit. It is the one change that would actually move throughput, and the only thing that would make a queue worth reconsidering.
 - **Harden the WAL:** length-prefixed records with CRC32 (JSONL detects a torn tail only by luck), plus snapshots so replay is O(state), not O(retained events).
 - **Fsync synchronously on fall acceptance** (~1% of traffic), closing the 100ms window for the one event class where it matters.
 - **Scale out:** `device_id` partitions cleanly, but rooms span devices, so occupancy needs a room-affine hop or a query-time merge. That is the real design work, not the sharding.
