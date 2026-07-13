@@ -1,0 +1,27 @@
+# One-command bring-up: `make up` (or `docker compose up --build`).
+#
+# No database or broker: all aggregation state is in memory, rebuilt on boot by
+# replaying the WAL. The only durable state is the WAL + alarm log under
+# DATA_DIR, which is why the named volume below matters: `make restart` (or a
+# `kill -9`) must find them still there, or restart-recovery is untestable.
+
+services:
+  service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      PORT: "8080"
+      DATA_DIR: /data
+      # WAL_RETENTION must stay above the 1h max query window plus one rotation,
+      # or the service refuses to start (see Config.Validate).
+      WAL_ROTATE_INTERVAL: "5m"
+      WAL_RETENTION: "75m"
+    ports:
+      - "8080:8080"
+    volumes:
+      - service-data:/data
+    restart: unless-stopped
+
+volumes:
+  service-data:

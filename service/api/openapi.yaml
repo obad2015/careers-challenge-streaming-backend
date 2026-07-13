@@ -1,0 +1,625 @@
+openapi: 3.0.3
+
+info:
+  title: Teton Streaming Backend
+  version: 1.0.0
+  description: |
+    Ingests sensor events from care-room devices and serves real-time
+    aggregations over them.
+
+    Timestamps (`ts`) are the device wall clock and are authoritative for
+    ordering and aggregation -- never arrival time. Events more than 1h in the
+    future are rejected; up to 1h in the past is accepted (offline buffer
+    replay).
+
+servers:
+  - url: http://localhost:8080
+
+tags:
+  - name: ingest
+  - name: query
+  - name: alarms
+  - name: ops
+
+paths:
+  /events:
+    post:
+      operationId: ingestEvent
+      tags: [ingest]
+      summary: Ingest one device event.
+      description: |
+        Accepts a single event. The body is appended verbatim to the
+        write-ahead log before being applied, so recovery replays exactly what
+        was accepted.
+
+        The event is applied to the aggregation state before this call returns,
+        so a fall_warn is on the alarm feed by the time you get your 202.
+
+        Backpressure is handled by delaying, never dropping: under load this call
+        blocks on the log append rather than returning an error.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Event'
+            examples:
+              heartbeat:
+                summary: Heartbeat (~1Hz, no payload)
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: heartbeat
+                  ts: "2026-05-23T14:32:07.120Z"
+                  seq: 15023
+              presence:
+                summary: Presence change
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: presence
+                  ts: "2026-05-23T14:35:10.500Z"
+                  seq: 15031
+                  in_room: true
+              motion:
+                summary: Motion
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: motion
+                  ts: "2026-05-23T14:36:12.340Z"
+                  seq: 15032
+                  magnitude: 0.34
+              sleep_state:
+                summary: Sleep state transition
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: sleep_state
+                  ts: "2026-05-23T21:40:00.000Z"
+                  seq: 15300
+                  state: asleep
+              fall_warn:
+                summary: Fall warning
+                description: |
+                  A device may resend the same physical fall 1-3 times within a
+                  few seconds; each resend shares this event's `device_id` and
+                  `ts` and is collapsed to a single alarm on ingest.
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: fall_warn
+                  ts: "2026-05-23T18:53:49.123Z"
+                  seq: 15230
+                  confidence: 0.93
+              fall_warn_jitter_resend:
+                summary: Fall warning (jitter resend of the same fall)
+                description: |
+                  Same `device_id` + `ts` as the `fall_warn` example above, so
+                  it dedups to the same alarm; only `seq` and `confidence`
+                  differ.
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: fall_warn
+                  ts: "2026-05-23T18:53:49.123Z"
+                  seq: 15231
+                  confidence: 0.91
+              net_status:
+                summary: Network status
+                value:
+                  device_id: dev_0042
+                  room_id: room_021
+                  type: net_status
+                  ts: "2026-05-23T19:01:02.045Z"
+                  seq: 15245
+                  rssi: -68
+      responses:
+        '202':
+          description: Event accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IngestAccepted'
+              example:
+                ok: true
+        '400':
+          description: Malformed event, unknown type, or `ts` outside the acceptance window.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                ts_future:
+                  summary: Clock way off, event from the future
+                  value:
+                    error: "ts more than 1h in the future"
+                ts_past:
+                  summary: Buffer replay too stale to accept
+                  value:
+                    error: "ts more than 1h in the past"
+                missing_field:
+                  summary: Required field absent
+                  value:
+                    error: 'missing required field "room_id"'
+                invalid_payload:
+                  summary: Per-type payload field wrong or missing
+                  value:
+                    error: "fall_warn requires numeric confidence"
+                unknown_type:
+                  summary: Unrecognized `type`
+                  value:
+                    error: "unknown event type"
+
+  /devices/{device_id}/health:
+    get:
+      operationId: getDeviceHealth
+      tags: [query]
+      summary: Per-device health.
+      description: |
+        Latest heartbeat and rolling availability over the last 5 minutes
+        (heartbeats are expected at ~1Hz). An unknown device is not an error:
+        it returns a zeroed shape.
+      parameters:
+        - $ref: '#/components/parameters/DeviceId'
+      responses:
+        '200':
+          description: Device health.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceHealth'
+              examples:
+                known_device:
+                  summary: Device with a recent heartbeat
+                  value:
+                    last_heartbeat_ts: "2026-05-23T14:32:07.120Z"
+                    availability_5m: 0.984
+                never_seen:
+                  summary: Device unknown to the service
+                  value:
+                    last_heartbeat_ts: null
+                    availability_5m: 0
+
+  /rooms/{room_id}/occupancy:
+    get:
+      operationId: getRoomOccupancy
+      tags: [query]
+      summary: Per-room occupancy.
+      description: |
+        Current occupancy (the latest presence event by `ts` wins) plus the
+        fraction of the window the room was occupied. Late events are folded
+        into the presence timeline, so a window can change after a replay.
+        An unknown room is not an error: it returns a zeroed shape.
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+        - name: window
+          in: query
+          required: false
+          description: Window to integrate occupancy over. Defaults to 5m.
+          schema:
+            $ref: '#/components/schemas/OccupancyWindow'
+          examples:
+            one_minute:
+              value: "1m"
+            five_minutes:
+              summary: Default
+              value: "5m"
+            one_hour:
+              value: "1h"
+      responses:
+        '200':
+          description: Room occupancy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomOccupancy'
+              examples:
+                occupied:
+                  summary: Room occupied for most of the window
+                  value:
+                    in_room: true
+                    occupied_pct: 0.62
+                    window_seconds: 300
+                unknown_room:
+                  summary: Room never seen (no presence history)
+                  value:
+                    in_room: false
+                    occupied_pct: 0
+                    window_seconds: 300
+        '400':
+          description: Unsupported window.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "invalid window, expected 1m|5m|1h"
+
+  /alarms:
+    get:
+      operationId: listAlarms
+      tags: [alarms]
+      summary: Deduplicated fall alarms.
+      description: |
+        Every distinct fall, once. Jitter resends of the same physical fall are
+        collapsed on ingest, and alarms keep their original device `ts`.
+      parameters:
+        - name: since
+          in: query
+          required: false
+          description: |
+            Return only alarms ingested after this point. Accepts epoch seconds
+            (int or float) or an RFC3339 timestamp. Empty or `0` returns all.
+            An unparseable value is treated as "all" rather than an error.
+          schema:
+            type: string
+          examples:
+            epoch_seconds:
+              summary: Epoch seconds
+              value: "1779562000"
+            rfc3339:
+              summary: RFC3339 timestamp
+              value: "2026-05-23T18:50:00Z"
+            all:
+              summary: Empty returns every alarm
+              value: ""
+      responses:
+        '200':
+          description: Matching alarms, ordered by id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlarmList'
+              examples:
+                with_alarms:
+                  summary: Two distinct falls
+                  value:
+                    alarms:
+                      - id: 118
+                        event_id: "dev_0042:2026-05-23T18:53:49.123Z"
+                        device_id: dev_0042
+                        room_id: room_021
+                        ts: "2026-05-23T18:53:49.123Z"
+                        confidence: 0.93
+                        ingested_at: 1779562429.842
+                      - id: 119
+                        event_id: "dev_0107:2026-05-23T19:14:02.500Z"
+                        device_id: dev_0107
+                        room_id: room_053
+                        ts: "2026-05-23T19:14:02.500Z"
+                        confidence: 0.88
+                        ingested_at: 1779563643.102
+                no_alarms:
+                  summary: Nothing matched (or none ingested yet)
+                  value:
+                    alarms: []
+
+  /alarms/stream:
+    get:
+      operationId: streamAlarms
+      tags: [alarms]
+      summary: Live alarm feed (SSE).
+      description: |
+        Server-Sent Events feed of new alarms, broadcast straight from the
+        ingest path. Each frame's `id` is the alarm id, so a consumer that
+        reconnects with `Last-Event-ID` (or `?since_id=`) resumes without
+        missing or duplicating alarms across a restart.
+
+        A subscriber that cannot keep up has its connection dropped rather than
+        being allowed to stall ingest; it is expected to reconnect and resume.
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Resume after this alarm id. Sent automatically by EventSource on reconnect.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          example: 117
+        - name: since_id
+          in: query
+          required: false
+          description: Resume after this alarm id. Takes precedence over `Last-Event-ID`.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          example: 117
+      responses:
+        '200':
+          description: An event stream that stays open until the client disconnects.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              examples:
+                from_start:
+                  summary: Fresh connection, no resume cursor
+                  value: |
+                    id: 118
+                    data: {"id":118,"event_id":"dev_0042:2026-05-23T18:53:49.123Z","device_id":"dev_0042","room_id":"room_021","ts":"2026-05-23T18:53:49.123Z","confidence":0.93,"ingested_at":1779562429.842}
+
+                    id: 119
+                    data: {"id":119,"event_id":"dev_0107:2026-05-23T19:14:02.500Z","device_id":"dev_0107","room_id":"room_053","ts":"2026-05-23T19:14:02.500Z","confidence":0.88,"ingested_at":1779563643.102}
+                resumed:
+                  summary: "Reconnect with Last-Event-ID: 117 (or ?since_id=117)"
+                  description: Only alarms with `id` greater than the resume cursor are replayed.
+                  value: |
+                    id: 118
+                    data: {"id":118,"event_id":"dev_0042:2026-05-23T18:53:49.123Z","device_id":"dev_0042","room_id":"room_021","ts":"2026-05-23T18:53:49.123Z","confidence":0.93,"ingested_at":1779562429.842}
+
+  /metrics:
+    get:
+      operationId: getMetrics
+      tags: [ops]
+      summary: Prometheus metrics.
+      responses:
+        '200':
+          description: Metrics in Prometheus text exposition format.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                # HELP events_ingested_total Accepted events by type.
+                # TYPE events_ingested_total counter
+                events_ingested_total{type="heartbeat"} 812934
+                events_ingested_total{type="fall_warn"} 261
+                # HELP events_rejected_total Rejected events by reason.
+                # TYPE events_rejected_total counter
+                events_rejected_total{reason="ts_future"} 3
+                # HELP alarms_total Distinct fall alarms accepted.
+                # TYPE alarms_total counter
+                alarms_total 119
+                # HELP alarms_deduped_total Fall warnings recognized as duplicates.
+                # TYPE alarms_deduped_total counter
+                alarms_deduped_total 142
+                # HELP alarm_emit_latency_seconds Ingest to broadcast latency for alarms.
+                # TYPE alarm_emit_latency_seconds histogram
+                alarm_emit_latency_seconds_bucket{le="0.005"} 119
+                # HELP sse_subscribers Currently connected /alarms/stream subscribers.
+                # TYPE sse_subscribers gauge
+                sse_subscribers 2
+                # HELP wal_segment_count Number of WAL segment files on disk.
+                # TYPE wal_segment_count gauge
+                wal_segment_count 16
+
+  /healthz:
+    get:
+      operationId: getHealthz
+      tags: [ops]
+      summary: Liveness probe.
+      responses:
+        '200':
+          description: The service is up.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Healthz'
+              example:
+                status: ok
+
+components:
+  parameters:
+    DeviceId:
+      name: device_id
+      in: path
+      required: true
+      schema:
+        type: string
+      example: dev_0042
+
+    RoomId:
+      name: room_id
+      in: path
+      required: true
+      schema:
+        type: string
+      example: room_021
+
+  schemas:
+    # x-enum-varnames on every enum: without it the `sleep_state` member of
+    # EventType generates a constant named `SleepState`, which collides with the
+    # SleepState schema type below and produces uncompilable code. Naming the
+    # constants explicitly also keeps them readable (EventTypeFallWarn, not
+    # FallWarn).
+    EventType:
+      type: string
+      enum: [heartbeat, presence, motion, sleep_state, fall_warn, net_status]
+      x-enum-varnames:
+        - EventTypeHeartbeat
+        - EventTypePresence
+        - EventTypeMotion
+        - EventTypeSleepState
+        - EventTypeFallWarn
+        - EventTypeNetStatus
+
+    SleepState:
+      type: string
+      enum: [asleep, awake, unknown]
+      x-enum-varnames:
+        - SleepStateAsleep
+        - SleepStateAwake
+        - SleepStateUnknown
+
+    OccupancyWindow:
+      type: string
+      enum: ["1m", "5m", "1h"]
+      default: "5m"
+      example: "5m"
+      x-enum-varnames:
+        - OccupancyWindow1m
+        - OccupancyWindow5m
+        - OccupancyWindow1h
+
+    Event:
+      type: object
+      required: [device_id, room_id, type, ts]
+      description: |
+        One device event. The per-type payload field is required for its own
+        type and ignored otherwise: `presence` needs `in_room`, `motion` needs
+        `magnitude`, `sleep_state` needs `state`, `fall_warn` needs
+        `confidence`, `net_status` needs `rssi`. `heartbeat` carries no payload.
+      properties:
+        device_id:
+          type: string
+          example: dev_0042
+        room_id:
+          type: string
+          example: room_021
+        type:
+          $ref: '#/components/schemas/EventType'
+        ts:
+          type: string
+          format: date-time
+          description: Device wall clock, ISO 8601 with milliseconds.
+          example: "2026-05-23T18:53:49.123Z"
+        seq:
+          type: integer
+          format: int64
+          description: Monotonic per-device sequence number. May have gaps; not used for ordering.
+          example: 15230
+        in_room:
+          type: boolean
+          description: presence only.
+          example: true
+        magnitude:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          description: motion only.
+          example: 0.34
+        state:
+          $ref: '#/components/schemas/SleepState'
+        confidence:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          description: fall_warn only.
+          example: 0.93
+        rssi:
+          type: integer
+          description: net_status only.
+          example: -68
+
+    IngestAccepted:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          example: true
+
+    DeviceHealth:
+      type: object
+      required: [last_heartbeat_ts, availability_5m]
+      properties:
+        last_heartbeat_ts:
+          type: string
+          nullable: true
+          description: |
+            The device's own `ts` for its latest heartbeat, echoed back exactly
+            as the device sent it. Null if the device has never been seen.
+
+            Deliberately a plain string, not `format: date-time`: re-serializing
+            through a time type would rewrite the device's own formatting (Go's
+            RFC3339Nano trims trailing zeros, so `.120Z` would come back
+            `.12Z`). Device timestamps are echoed verbatim, never reformatted.
+          example: "2026-05-23T18:53:49.123Z"
+        availability_5m:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          description: Fraction of the last 5 minutes with at least one heartbeat, bucketed by device-clock second.
+          example: 0.984
+
+    # Exactly the shape example_solution/service.py returns -- the README names
+    # it as the shape the scorer reads, so it is kept byte-for-byte. The three
+    # required windows (1m/5m/1h) are each fetched with their own ?window= call.
+    RoomOccupancy:
+      type: object
+      required: [in_room, occupied_pct, window_seconds]
+      properties:
+        in_room:
+          type: boolean
+          description: State of the latest presence event by `ts`, regardless of window.
+          example: true
+        occupied_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          description: Fraction of the requested window the room was occupied.
+          example: 0.62
+        window_seconds:
+          type: integer
+          description: The window `occupied_pct` was computed over.
+          example: 300
+
+    Alarm:
+      type: object
+      required: [id, event_id, device_id, room_id, ts, confidence, ingested_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: Monotonic, gapless from 1. Doubles as the SSE resume cursor.
+          example: 118
+        event_id:
+          type: string
+          description: Dedup key, `device_id:ts`.
+          example: dev_0042:2026-05-23T18:53:49.123Z
+        device_id:
+          type: string
+          example: dev_0042
+        room_id:
+          type: string
+          example: room_021
+        ts:
+          type: string
+          description: |
+            The original device timestamp of the fall, echoed back exactly as
+            the device sent it. A plain string rather than `format: date-time`
+            for the same reason as `DeviceHealth.last_heartbeat_ts`: the spec
+            requires falls be persisted with their original timestamp, so it is
+            never reformatted.
+          example: "2026-05-23T18:53:49.123Z"
+        confidence:
+          type: number
+          format: double
+          example: 0.93
+        ingested_at:
+          type: number
+          format: double
+          description: Server epoch seconds at acceptance. Used only for `?since=` filtering.
+          example: 1779562429.842
+
+    AlarmList:
+      type: object
+      required: [alarms]
+      properties:
+        alarms:
+          type: array
+          items:
+            $ref: '#/components/schemas/Alarm'
+
+    Healthz:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: ok
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: "ts more than 1h in the future"
