@@ -46,7 +46,9 @@ func (s *Server) IngestEvent(c echo.Context) error {
 
 	event.ReceivedAt = receivedAt
 
-	// WAL first: an event is only "accepted" once it is durable.
+	// WAL before apply, so recovery never replays less than we aggregated. The
+	// append is buffered and fsynced on the commit tick, so a hard kill can still
+	// lose up to that window of already-202'd events.
 	if err := s.wal.Append(body); err != nil {
 		slog.Error("wal append failed", "error", err)
 
